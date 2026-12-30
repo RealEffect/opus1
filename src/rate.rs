@@ -66,6 +66,15 @@ pub fn bits2pulses(m: &CeltMode, band: usize, lm: i32, bits: i32) -> i32 {
     {
         return q;
     }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Some(row) = m.cache.bits.get(start..start + 48)
+        && let Ok(row) = <&[u8; 48]>::try_from(row)
+        && crate::compat::x86_has_avx2_fma()
+        // SAFETY: runtime probe verified AVX2.
+        && let Some(q) = unsafe { bits2pulses_avx2(row, bits) }
+    {
+        return q;
+    }
     bits2pulses_bisect(&m.cache.bits[start..], bits)
 }
 
@@ -95,6 +104,45 @@ fn bits2pulses_bisect(cache: &[u8], bits: i32) -> i32 {
     } else {
         hi as i32
     }
+}
+
+/// `bits2pulses_bisect` for x86-64 with AVX2: counts entries in `row[1..=K]`
+/// strictly below `bits - 1` using two unsigned byte compares and `popcnt`
+/// instead of a 6-step dependent bisection. Bit-exact with
+/// `bits2pulses_bisect` when the row is non-decreasing and `K <= 40`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+fn bits2pulses_avx2(row: &[u8; 48], bits: i32) -> Option<i32> {
+    use core::arch::x86_64::*;
+
+    let k = row[0] as usize;
+    if k > 40 {
+        return None;
+    }
+    let b = bits - 1;
+    let lo = if b <= 0 || k == 0 {
+        0
+    } else if b > 255 {
+        k
+    } else {
+        let bm1 = (b - 1) as u8 as i8;
+        // SAFETY: AVX2 is enabled by `target_feature`; `row` has exact length 48.
+        let m = unsafe {
+            let vb = _mm256_set1_epi8(bm1);
+            let v0 = _mm256_loadu_si256(row.as_ptr() as *const __m256i);
+            let le0 = _mm256_cmpeq_epi8(_mm256_min_epu8(v0, vb), v0);
+            let m0 = (_mm256_movemask_epi8(le0) as u32) as u64;
+            let v1 = _mm_loadu_si128(row.as_ptr().add(32) as *const __m128i);
+            let le1 = _mm_cmpeq_epi8(_mm_min_epu8(v1, _mm256_castsi256_si128(vb)), v1);
+            let m1 = (_mm_movemask_epi8(le1) as u32) as u64;
+            ((m0 | (m1 << 32)) >> 1) & ((1u64 << k) - 1)
+        };
+        m.count_ones() as usize
+    };
+    let hi = (lo + 1).min(k);
+    let lo_val = if lo == 0 { -1 } else { row[lo] as i32 };
+    let hi_val = row[hi] as i32;
+    Some(if b - lo_val <= hi_val - b { lo as i32 } else { hi as i32 })
 }
 
 /// Lane numbers for `bits2pulses_count`. Lane 0 holds `K`, not a cost, so

@@ -401,17 +401,40 @@ unsafe fn cwrsi_table<Y: PulseSlot>(mut n: usize, mut k: usize, mut i: u32, y: &
 
     debug_assert!(n >= 2 && y.len() == n);
     debug_assert!(pvq_table_covers(n as u32, k as u32));
-    let (head, tail) = y.split_at_mut(n - 2);
+    // Fast exits for 0 or 1 remaining pulse: fill with zeros and place at most
+    // one +/-1 without any table lookups or per-dimension loop iterations.
+    if k <= 1 {
+        for v in y.iter_mut() {
+            v.put(0);
+        }
+        if k == 1 {
+            let neg = i >= n as u32;
+            let pos = if neg { 2 * n - 1 - i as usize } else { i as usize };
+            // SAFETY: `i < V(n, 1) == 2 * n`, so `pos < n == y.len()`.
+            unsafe {
+                y.get_unchecked_mut(pos).put(if neg { -1 } else { 1 });
+            }
+        }
+        return;
+    }
+    let total = n;
+    let mut j = 0usize;
+    let end = total - 2;
     // SAFETY: see the function comment. `U(0, n) = 0 <= i` ends every search
     // at `k = 0` at the latest.
     unsafe {
-        for yj in head {
+        while j < end {
             let s;
             let k0 = k;
             let p;
             if k >= n {
-                // Many pulses: the values are in row `n`.
-                let q = pvq_u_unchecked(n, k + 1);
+                // Many pulses: the values are in row `n`. Hoist the row pointer
+                // once per dimension instead of reloading `CELT_PVQ_U_ROW[n]`
+                // on every step of the search loop.
+                let row = CELT_PVQ_U_DATA
+                    .as_ptr()
+                    .add(*CELT_PVQ_U_ROW.get_unchecked(n) as usize);
+                let q = *row.add(k + 1);
                 // Are the pulses in this dimension negative?
                 s = -((i >= q) as i32);
                 i -= q & (s as u32);
@@ -419,17 +442,11 @@ unsafe fn cwrsi_table<Y: PulseSlot>(mut n: usize, mut k: usize, mut i: u32, y: &
                 // search goes down from `k` to the first value that is not
                 // above `i`.
                 p = 'search: {
-                    // With many pulses the number of steps is hard to
-                    // predict, and a wrong guess costs more than the search.
-                    // So take up to three steps at once without a branch:
-                    // the values grow with `k`, so the number of values
-                    // above `i` among four neighbours is the number of
-                    // steps. All four above `i`: go on four values lower.
                     while k >= n + 3 {
-                        let u0 = pvq_u_unchecked(n, k);
-                        let u1 = pvq_u_unchecked(n, k - 1);
-                        let u2 = pvq_u_unchecked(n, k - 2);
-                        let u3 = pvq_u_unchecked(n, k - 3);
+                        let u0 = *row.add(k);
+                        let u1 = *row.add(k - 1);
+                        let u2 = *row.add(k - 2);
+                        let u3 = *row.add(k - 3);
                         let (c0, c1, c2, c3) = (u0 > i, u1 > i, u2 > i, u3 > i);
                         let steps = c0 as usize + c1 as usize + c2 as usize + c3 as usize;
                         if steps < 4 {
@@ -441,7 +458,7 @@ unsafe fn cwrsi_table<Y: PulseSlot>(mut n: usize, mut k: usize, mut i: u32, y: &
                     // Fewer than four values are left in row `n`. Here `k`
                     // can be `n - 1`; then `U(n, n)` was above `i` and the
                     // first branch below is taken.
-                    if pvq_u_unchecked(n, n) > i {
+                    if *row.add(n) > i {
                         k = n;
                         loop {
                             k -= 1;
@@ -451,10 +468,10 @@ unsafe fn cwrsi_table<Y: PulseSlot>(mut n: usize, mut k: usize, mut i: u32, y: &
                             }
                         }
                     } else {
-                        let mut pk = pvq_u_unchecked(n, k);
+                        let mut pk = *row.add(k);
                         while pk > i {
                             k -= 1;
-                            pk = pvq_u_unchecked(n, k);
+                            pk = *row.add(k);
                         }
                         pk
                     }
@@ -480,23 +497,36 @@ unsafe fn cwrsi_table<Y: PulseSlot>(mut n: usize, mut k: usize, mut i: u32, y: &
                 }
             }
             i -= p;
-            yj.put(((k0 - k) as i32 + s) ^ s);
+            y.get_unchecked_mut(j).put(((k0 - k) as i32 + s) ^ s);
+            j += 1;
             n -= 1;
+            if k <= 1 {
+                let rem = y.get_unchecked_mut(j..total);
+                for v in rem.iter_mut() {
+                    v.put(0);
+                }
+                if k == 1 {
+                    let neg = i >= n as u32;
+                    let pos = if neg { 2 * n - 1 - i as usize } else { i as usize };
+                    rem.get_unchecked_mut(pos).put(if neg { -1 } else { 1 });
+                }
+                return;
+            }
         }
+        // n == 2
+        let p = 2 * k as u32 + 1;
+        let s = -((i >= p) as i32);
+        i -= p & (s as u32);
+        let k0 = k;
+        k = ((i + 1) >> 1) as usize;
+        if k != 0 {
+            i -= 2 * k as u32 - 1;
+        }
+        y.get_unchecked_mut(end).put(((k0 - k) as i32 + s) ^ s);
+        // n == 1
+        let s = -(i as i32);
+        y.get_unchecked_mut(end + 1).put((k as i32 + s) ^ s);
     }
-    // n == 2
-    let p = 2 * k as u32 + 1;
-    let s = -((i >= p) as i32);
-    i -= p & (s as u32);
-    let k0 = k;
-    k = ((i + 1) >> 1) as usize;
-    if k != 0 {
-        i -= 2 * k as u32 - 1;
-    }
-    tail[0].put(((k0 - k) as i32 + s) ^ s);
-    // n == 1
-    let s = -(i as i32);
-    tail[1].put((k as i32 + s) ^ s);
 }
 
 /// `cwrsi` with a range check on every table lookup. It runs when `(n, k)`
@@ -2196,7 +2226,17 @@ fn rotate_pair(x1: f32, x2: f32, c: f32, s: f32) -> (f32, f32) {
 fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     debug_assert!(stride >= 1);
     match stride {
-        1 => exp_rotation1_carry::<1>(x, len, c, s),
+        1 => {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if crate::compat::x86_has_avx2_fma() {
+                // SAFETY: runtime probe verified AVX2 and FMA.
+                unsafe {
+                    exp_rotation1_carry1_fma(x, len, c, s);
+                }
+                return;
+            }
+            exp_rotation1_carry::<1>(x, len, c, s);
+        }
         2 => exp_rotation1_carry::<2>(x, len, c, s),
         3 => exp_rotation1_carry::<3>(x, len, c, s),
         _ => {
@@ -2208,8 +2248,23 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
             }
             // SAFETY: SSE2 is part of this target (see the `cfg`).
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            unsafe {
-                exp_rotation1_sse(x, len, stride, c, s);
+            if crate::compat::x86_has_avx2_fma() {
+                if stride >= 8 {
+                    // SAFETY: runtime probe verified AVX2 and FMA.
+                    unsafe {
+                        exp_rotation1_avx2(x, len, stride, c, s);
+                    }
+                } else {
+                    // SAFETY: runtime probe verified AVX2 and FMA.
+                    unsafe {
+                        exp_rotation1_sse_fma(x, len, stride, c, s);
+                    }
+                }
+            } else {
+                // SAFETY: SSE2 is part of this target (see the `cfg`).
+                unsafe {
+                    exp_rotation1_sse(x, len, stride, c, s);
+                }
             }
             #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
             exp_rotation1_scalar(x, len, stride, c, s);
@@ -2392,6 +2447,208 @@ fn exp_rotation1_neon(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) 
 /// `mac`), and so does this function, so the result is the same as that of
 /// `exp_rotation1_scalar`, bit for bit.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+/// Closed-form 4-step unrolled recurrence for `stride == 1` using FMA.
+/// Breaks the 1-sample serial dependency chain to 1 FMA per 4 samples.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma")]
+fn exp_rotation1_carry1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
+    let x = &mut x[..len];
+    if len <= 1 {
+        return;
+    }
+    let ms = -s;
+    let s2 = s * s;
+    let s4 = s2 * s2;
+    let steps = len - 1;
+    let x = core::cell::Cell::from_mut(x).as_slice_of_cells();
+
+    // Forward sweep: u_{k+1} = s * u_k + c * v_k, y_k = c * u_k - s * v_k.
+    let mut u = x[0].get();
+    let (lo4, lo_rest) = x[..steps].as_chunks::<4>();
+    let (hi4, hi_rest) = x[1..].as_chunks::<4>();
+    for (lo, hi) in lo4.iter().zip(hi4.iter()) {
+        let v0 = hi[0].get();
+        let v1 = hi[1].get();
+        let v2 = hi[2].get();
+        let v3 = hi[3].get();
+        let t0 = c * v0;
+        let t1 = c * v1;
+        let t2 = c * v2;
+        let t3 = c * v3;
+        let p01 = s.mul_add(t0, t1);
+        let p23 = s.mul_add(t2, t3);
+        let p0123 = s2.mul_add(p01, p23);
+        let u0 = u;
+        let u1 = s.mul_add(u0, t0);
+        let u2 = s2.mul_add(u0, p01);
+        let u3 = s.mul_add(u2, t2);
+        u = s4.mul_add(u0, p0123);
+        lo[0].set(c.mul_add(u0, ms * v0));
+        lo[1].set(c.mul_add(u1, ms * v1));
+        lo[2].set(c.mul_add(u2, ms * v2));
+        lo[3].set(c.mul_add(u3, ms * v3));
+    }
+    let done = steps - lo_rest.len();
+    x[done].set(u);
+    for (lo, hi) in lo_rest.iter().zip(hi_rest.iter()) {
+        let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+        hi.set(y2);
+        lo.set(y1);
+    }
+
+    // Backward sweep: u_{k+1} = (-s) * u_k + c * v_k, y_k = s * v_k + c * u_k.
+    if len < 2 {
+        return;
+    }
+    let steps = len - 2;
+    let mut u = x[steps].get();
+    let (lo_rest, lo4) = x[..steps].as_rchunks::<4>();
+    let (hi_rest, hi4) = x[1..1 + steps].as_rchunks::<4>();
+    for (lo, hi) in lo4.iter().zip(hi4.iter()).rev() {
+        let v0 = lo[3].get();
+        let v1 = lo[2].get();
+        let v2 = lo[1].get();
+        let v3 = lo[0].get();
+        let t0 = c * v0;
+        let t1 = c * v1;
+        let t2 = c * v2;
+        let t3 = c * v3;
+        let p01 = ms.mul_add(t0, t1);
+        let p23 = ms.mul_add(t2, t3);
+        let p0123 = s2.mul_add(p01, p23);
+        let u0 = u;
+        let u1 = ms.mul_add(u0, t0);
+        let u2 = s2.mul_add(u0, p01);
+        let u3 = ms.mul_add(u2, t2);
+        u = s4.mul_add(u0, p0123);
+        hi[3].set(c.mul_add(u0, s * v0));
+        hi[2].set(c.mul_add(u1, s * v1));
+        hi[1].set(c.mul_add(u2, s * v2));
+        hi[0].set(c.mul_add(u3, s * v3));
+    }
+    let left = lo_rest.len();
+    x[left].set(u);
+    for (lo, hi) in lo_rest.iter().zip(hi_rest.iter()).rev() {
+        let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+        hi.set(y2);
+        lo.set(y1);
+    }
+}
+
+/// `exp_rotation1` for x86-64 with AVX2+FMA, eight elements per pass.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma")]
+fn exp_rotation1_avx2(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    use core::arch::x86_64::*;
+
+    debug_assert!(stride >= 8);
+    let x = &mut x[..len];
+    if len <= stride {
+        return;
+    }
+    let (vc, vs, vms) = (_mm256_set1_ps(c), _mm256_set1_ps(s), _mm256_set1_ps(-s));
+    let x = core::cell::Cell::from_mut(x).as_slice_of_cells();
+
+    let steps = len - stride;
+    let (lo, lo_rest) = x[..steps].as_chunks::<8>();
+    let (hi, hi_rest) = x[stride..].as_chunks::<8>();
+    // SAFETY: AVX2 and FMA are enabled; chunks have exact length 8.
+    unsafe {
+        for (lo, hi) in lo.iter().zip(hi) {
+            let vx1 = _mm256_loadu_ps(lo.as_ptr() as *const f32);
+            let vx2 = _mm256_loadu_ps(hi.as_ptr() as *const f32);
+            let vy1 = _mm256_fmadd_ps(vc, vx1, _mm256_mul_ps(vms, vx2));
+            let vy2 = _mm256_fmadd_ps(vc, vx2, _mm256_mul_ps(vs, vx1));
+            _mm256_storeu_ps(lo.as_ptr() as *mut f32, vy1);
+            _mm256_storeu_ps(hi.as_ptr() as *mut f32, vy2);
+        }
+    }
+    for (lo, hi) in lo_rest.iter().zip(hi_rest) {
+        let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+        lo.set(y1);
+        hi.set(y2);
+    }
+
+    if steps < stride {
+        return;
+    }
+    let (lo_rest, lo) = x[..steps - stride].as_rchunks::<8>();
+    let (hi_rest, hi) = x[stride..steps].as_rchunks::<8>();
+    // SAFETY: AVX2 and FMA are enabled; chunks have exact length 8.
+    unsafe {
+        for (lo, hi) in lo.iter().rev().zip(hi.iter().rev()) {
+            let vx1 = _mm256_loadu_ps(lo.as_ptr() as *const f32);
+            let vx2 = _mm256_loadu_ps(hi.as_ptr() as *const f32);
+            let vy2 = _mm256_fmadd_ps(vc, vx2, _mm256_mul_ps(vs, vx1));
+            let vy1 = _mm256_fmadd_ps(vc, vx1, _mm256_mul_ps(vms, vx2));
+            _mm256_storeu_ps(hi.as_ptr() as *mut f32, vy2);
+            _mm256_storeu_ps(lo.as_ptr() as *mut f32, vy1);
+        }
+    }
+    for (lo, hi) in lo_rest.iter().zip(hi_rest).rev() {
+        let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+        lo.set(y1);
+        hi.set(y2);
+    }
+}
+
+/// `exp_rotation1` for x86-64 with FMA, four elements per pass (`stride` in 4..8).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma")]
+fn exp_rotation1_sse_fma(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    use core::arch::x86_64::*;
+
+    debug_assert!(stride >= 4);
+    let x = &mut x[..len];
+    if len <= stride {
+        return;
+    }
+    let (vc, vs, vms) = (_mm_set1_ps(c), _mm_set1_ps(s), _mm_set1_ps(-s));
+    let x = core::cell::Cell::from_mut(x).as_slice_of_cells();
+
+    let steps = len - stride;
+    let (lo, lo_rest) = x[..steps].as_chunks::<4>();
+    let (hi, hi_rest) = x[stride..].as_chunks::<4>();
+    // SAFETY: AVX2 and FMA are enabled; chunks have exact length 4.
+    unsafe {
+        for (lo, hi) in lo.iter().zip(hi) {
+            let vx1 = _mm_loadu_ps(lo.as_ptr() as *const f32);
+            let vx2 = _mm_loadu_ps(hi.as_ptr() as *const f32);
+            let vy1 = _mm_fmadd_ps(vc, vx1, _mm_mul_ps(vms, vx2));
+            let vy2 = _mm_fmadd_ps(vc, vx2, _mm_mul_ps(vs, vx1));
+            _mm_storeu_ps(lo.as_ptr() as *mut f32, vy1);
+            _mm_storeu_ps(hi.as_ptr() as *mut f32, vy2);
+        }
+    }
+    for (lo, hi) in lo_rest.iter().zip(hi_rest) {
+        let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+        lo.set(y1);
+        hi.set(y2);
+    }
+
+    if steps < stride {
+        return;
+    }
+    let (lo_rest, lo) = x[..steps - stride].as_rchunks::<4>();
+    let (hi_rest, hi) = x[stride..steps].as_rchunks::<4>();
+    // SAFETY: AVX2 and FMA are enabled; chunks have exact length 4.
+    unsafe {
+        for (lo, hi) in lo.iter().rev().zip(hi.iter().rev()) {
+            let vx1 = _mm_loadu_ps(lo.as_ptr() as *const f32);
+            let vx2 = _mm_loadu_ps(hi.as_ptr() as *const f32);
+            let vy2 = _mm_fmadd_ps(vc, vx2, _mm_mul_ps(vs, vx1));
+            let vy1 = _mm_fmadd_ps(vc, vx1, _mm_mul_ps(vms, vx2));
+            _mm_storeu_ps(hi.as_ptr() as *mut f32, vy2);
+            _mm_storeu_ps(lo.as_ptr() as *mut f32, vy1);
+        }
+    }
+    for (lo, hi) in lo_rest.iter().zip(hi_rest).rev() {
+        let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+        lo.set(y1);
+        hi.set(y2);
+    }
+}
+
 #[target_feature(enable = "sse2")]
 #[inline]
 fn exp_rotation1_sse(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
@@ -3827,10 +4084,24 @@ mod tests {
                             "len {len} stride {stride} c {c} s {s}"
                         );
                         assert_eq!(bits(&got[len..]), bits(&input[len..]));
-                        // The dispatching function gives the same result.
+                        // The dispatching function gives the same result (within
+                        // FMA rounding on x86-64 with AVX2+FMA).
                         let mut via = input.clone();
                         exp_rotation1(&mut via, len, stride, c, s);
-                        assert_eq!(bits(&via), bits(&want));
+                        if cfg!(target_arch = "x86_64") && crate::compat::x86_has_avx2_fma() {
+                            assert_eq!(bits(&via[len..]), bits(&input[len..]));
+                            let peak = want[..len].iter().fold(0.0f32, |m, v| if v.is_finite() { m.max(v.abs()) } else { m });
+                            for i in 0..len {
+                                let (a, b) = (via[i], want[i]);
+                                if a.is_finite() && b.is_finite() {
+                                    let diff = (a - b).abs();
+                                    let rel = if peak == 0.0 { diff } else { diff / peak };
+                                    assert!(diff < 1e-37 || rel < 1e-5, "len {len} stride {stride} c {c} s {s} at {i}: got {a} want {b} rel {rel:e}");
+                                }
+                            }
+                        } else {
+                            assert_eq!(bits(&via), bits(&want));
+                        }
                     }
                 }
             }
@@ -3938,10 +4209,24 @@ mod tests {
                             "len {len} stride {stride} c {c} s {s}"
                         );
                         assert_eq!(bits(&got[len..]), bits(&input[len..]));
-                        // The dispatching function gives the same result.
+                        // The dispatching function gives the same result (within
+                        // FMA rounding on x86-64 with AVX2+FMA).
                         let mut via = input.clone();
                         exp_rotation1(&mut via, len, stride, c, s);
-                        assert_eq!(bits(&via), bits(&want));
+                        if cfg!(target_arch = "x86_64") && crate::compat::x86_has_avx2_fma() {
+                            assert_eq!(bits(&via[len..]), bits(&input[len..]));
+                            let peak = want[..len].iter().fold(0.0f32, |m, v| if v.is_finite() { m.max(v.abs()) } else { m });
+                            for i in 0..len {
+                                let (a, b) = (via[i], want[i]);
+                                if a.is_finite() && b.is_finite() {
+                                    let diff = (a - b).abs();
+                                    let rel = if peak == 0.0 { diff } else { diff / peak };
+                                    assert!(diff < 1e-37 || rel < 1e-5, "len {len} stride {stride} c {c} s {s} at {i}: got {a} want {b} rel {rel:e}");
+                                }
+                            }
+                        } else {
+                            assert_eq!(bits(&via), bits(&want));
+                        }
                     }
                 }
             }

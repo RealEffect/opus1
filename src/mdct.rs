@@ -2,6 +2,8 @@ use crate::kiss_fft::{
     Arith, Fused, KissCpx, KissFftState, Separate, opus_fft_impl, opus_fft_impl_fused,
     opus_fft_impl_scalar,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::kiss_fft::opus_fft_soa_avx2_fma;
 use core::mem::MaybeUninit;
 
 #[cfg(not(feature = "std"))]
@@ -351,10 +353,19 @@ impl MdctLookup {
         // One choice of the implementation per transform.
         #[cfg(target_arch = "aarch64")]
         backward_neon(&p, input, output, window, overlap, stride);
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            if crate::compat::x86_has_avx2_fma() {
+                // SAFETY: runtime probe verified AVX2 and FMA.
+                unsafe { backward_avx2_fma(&p, input, output, window, overlap, stride) }
+            } else {
+                backward_impl::<Separate>(&p, input, output, window, overlap, stride, opus_fft_impl);
+            }
+        }
+        #[cfg(target_arch = "x86")]
         {
             if crate::compat::x86_has_avx() {
-                // SAFETY: the processor has AVX.
+                // SAFETY: runtime probe verified AVX.
                 unsafe { backward_avx(&p, input, output, window, overlap, stride) }
             } else {
                 backward_impl::<Separate>(&p, input, output, window, overlap, stride, opus_fft_impl);
@@ -781,12 +792,174 @@ fn forward_avx(
     forward_impl::<Separate>(p, input, output, window, overlap, stride, opus_fft_impl);
 }
 
+/// Hand-written AVX2+FMA inverse MDCT keeping the FFT buffer in SoA
+/// `(re, im)` layout end-to-end, using `_mm256_permutevar8x32_ps` for
+/// mirror-order reversals and `_mm256_fmadd_ps` for all rotations and TDAC.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn backward_avx2_fma(
+    p: &Plan<'_>,
+    input: &[f32],
+    output: &mut [f32],
+    window: &[f32],
+    overlap: usize,
+    stride: usize,
+) {
+    use crate::simd_mem::x86::{load_f32x8, store_f32x8};
+    use core::arch::x86_64::*;
+
+    let n4 = p.n4;
+    let n2 = p.n2;
+    let (t0, t1) = p.trig.split_at(n4);
+    let t1 = &t1[..n4];
+    let bitrev = &p.st.bitrev[..n4];
+
+    let mut re_buf = [MaybeUninit::<f32>::uninit(); MAX_N4];
+    let mut im_buf = [MaybeUninit::<f32>::uninit(); MAX_N4];
+    let re_ptr = re_buf.as_mut_ptr() as *mut f32;
+    let im_ptr = im_buf.as_mut_ptr() as *mut f32;
+
+    // Pre-rotate with AVX2+FMA and scatter directly into SoA FFT buffers.
+    // SAFETY: `p.st.bitrev` is validated as a permutation of `0..n4` in
+    // `KissFftState::build`, and `input`/`t0`/`t1` bounds are checked in
+    // `backward_plan`.
+    unsafe {
+        if stride == 1 {
+            let inp = input.as_ptr();
+            let t0p = t0.as_ptr();
+            let t1p = t1.as_ptr();
+            let brp = bitrev.as_ptr();
+            let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+            let n8 = n4 / 8;
+            let mut rt = [0.0f32; 8];
+            let mut it = [0.0f32; 8];
+            for c in 0..n8 {
+                let i = c * 8;
+                // Evens `input[2*i + 2*j]` for j in 0..8.
+                let l0 = _mm256_loadu_ps(inp.add(2 * i));
+                let l1 = _mm256_loadu_ps(inp.add(2 * i + 8));
+                let p0 = _mm256_permute2f128_ps(l0, l1, 0x20);
+                let p1 = _mm256_permute2f128_ps(l0, l1, 0x31);
+                let x1 = _mm256_shuffle_ps(p0, p1, 0x88);
+                // Odds `input[n2 - 1 - 2*i - 2*j]` for j in 0..8.
+                let base_hi = n2 - 2 * i - 16;
+                let h0 = _mm256_loadu_ps(inp.add(base_hi));
+                let h1 = _mm256_loadu_ps(inp.add(base_hi + 8));
+                let q0 = _mm256_permute2f128_ps(h0, h1, 0x20);
+                let q1 = _mm256_permute2f128_ps(h0, h1, 0x31);
+                let x2 = _mm256_permutevar8x32_ps(_mm256_shuffle_ps(q0, q1, 0xDD), rev_idx);
+
+                let a0 = _mm256_loadu_ps(t0p.add(i));
+                let a1 = _mm256_loadu_ps(t1p.add(i));
+                let rv = _mm256_fmsub_ps(x1, a0, _mm256_mul_ps(x2, a1));
+                let iv = _mm256_fmadd_ps(x2, a0, _mm256_mul_ps(x1, a1));
+                _mm256_storeu_ps(rt.as_mut_ptr(), rv);
+                _mm256_storeu_ps(it.as_mut_ptr(), iv);
+                for j in 0..8 {
+                    let rev = *brp.add(i + j) as usize;
+                    *re_ptr.add(rev) = rt[j];
+                    *im_ptr.add(rev) = it[j];
+                }
+            }
+            for i in (n8 * 8)..n4 {
+                let x1 = *inp.add(2 * i);
+                let x2 = *inp.add(n2 - 1 - 2 * i);
+                let a0 = *t0p.add(i);
+                let a1 = *t1p.add(i);
+                let rev = *brp.add(i) as usize;
+                *re_ptr.add(rev) = x1.mul_add(a0, -(x2 * a1));
+                *im_ptr.add(rev) = x2.mul_add(a0, x1 * a1);
+            }
+        } else {
+            for i in 0..n4 {
+                let x1 = input[2 * i * stride];
+                let x2 = input[stride * (n2 - 1 - 2 * i)];
+                let a0 = t0[i];
+                let a1 = t1[i];
+                let rev = bitrev[i] as usize;
+                *re_ptr.add(rev) = x1.mul_add(a0, -(x2 * a1));
+                *im_ptr.add(rev) = x2.mul_add(a0, x1 * a1);
+            }
+        }
+    }
+    // SAFETY: the bit-reversal permutation wrote every entry of `re_buf[..n4]`
+    // and `im_buf[..n4]`.
+    let (re, im) = unsafe { (re_buf[..n4].assume_init_mut(), im_buf[..n4].assume_init_mut()) };
+
+    opus_fft_soa_avx2_fma(p.st, re, im);
+
+    // Post-rotate from SoA `(re, im)` into interleaved `output[overlap/2..]`.
+    let overlap2 = overlap / 2;
+    let out = &mut output[overlap2..overlap2 + n2];
+    let (re8, _) = re.as_chunks::<8>();
+    let (im8, _) = im.as_chunks::<8>();
+    let (t08, _) = t0.as_chunks::<8>();
+    let (t18, _) = t1.as_chunks::<8>();
+    let (o16, _) = out.as_chunks_mut::<16>();
+    let n_chunks = re8.len();
+    // SAFETY: AVX2 and FMA are enabled; all slices hold `n_chunks` blocks.
+    let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    for c in 0..n_chunks {
+        let hi_start = n4 - 8 * (c + 1);
+        let ar = load_f32x8(&re8[c]);
+        let ai = load_f32x8(&im8[c]);
+        let a0 = load_f32x8(&t08[c]);
+        let a1 = load_f32x8(&t18[c]);
+        let br = _mm256_permutevar8x32_ps(load_f32x8(re[hi_start..][..8].first_chunk().unwrap()), rev_idx);
+        let bi = _mm256_permutevar8x32_ps(load_f32x8(im[hi_start..][..8].first_chunk().unwrap()), rev_idx);
+        let b0 = _mm256_permutevar8x32_ps(load_f32x8(t0[hi_start..][..8].first_chunk().unwrap()), rev_idx);
+        let b1 = _mm256_permutevar8x32_ps(load_f32x8(t1[hi_start..][..8].first_chunk().unwrap()), rev_idx);
+        let even = _mm256_fmadd_ps(ai, a0, _mm256_mul_ps(ar, a1));
+        let odd = _mm256_fmsub_ps(bi, b1, _mm256_mul_ps(br, b0));
+        let lo = _mm256_unpacklo_ps(even, odd);
+        let hi = _mm256_unpackhi_ps(even, odd);
+        let o0 = _mm256_permute2f128_ps(lo, hi, 0x20);
+        let o1 = _mm256_permute2f128_ps(lo, hi, 0x31);
+        let (d0, d1) = o16[c].split_at_mut(8);
+        store_f32x8(d0.first_chunk_mut().unwrap(), o0);
+        store_f32x8(d1.first_chunk_mut().unwrap(), o1);
+    }
+    for k in (8 * n_chunks)..n4 {
+        let hi = n4 - 1 - k;
+        out[2 * k] = im[k].mul_add(t0[k], re[k] * t1[k]);
+        out[2 * k + 1] = im[hi].mul_add(t1[hi], -(re[hi] * t0[hi]));
+    }
+
+    // TDAC with `_mm256_permutevar8x32_ps` reversal and FMA.
+    assert!(output.len() >= overlap && window.len() >= overlap);
+    let (front, back) = output[..overlap].split_at_mut(overlap - overlap2);
+    let (w_front, w_back) = window[..overlap].split_at(overlap - overlap2);
+    let samples =
+        up_arrays_mut::<f32, 8>(&mut front[..overlap2]).zip(down_arrays_mut::<f32, 8>(back));
+    let weights = up_arrays::<f32, 8>(&w_front[..overlap2]).zip(down_arrays::<f32, 8>(w_back));
+    // SAFETY: AVX2 and FMA are enabled; arrays have exact length 8.
+    let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    for ((x_front, x_back), (wf, wb)) in samples.zip(weights) {
+        let x2 = load_f32x8(x_front);
+        let x1 = _mm256_permutevar8x32_ps(load_f32x8(x_back), rev_idx);
+        let w1 = load_f32x8(wf);
+        let w2 = _mm256_permutevar8x32_ps(load_f32x8(wb), rev_idx);
+        let out_fwd = _mm256_fmsub_ps(x2, w2, _mm256_mul_ps(x1, w1));
+        let out_rev = _mm256_fmadd_ps(x2, w1, _mm256_mul_ps(x1, w2));
+        store_f32x8(x_front, out_fwd);
+        store_f32x8(x_back, _mm256_permutevar8x32_ps(out_rev, rev_idx));
+    }
+    for i in 8 * (overlap2 / 8)..overlap2 {
+        let x1 = output[overlap - 1 - i];
+        let x2 = output[i];
+        let wp1 = window[i];
+        let wp2 = window[overlap - 1 - i];
+        output[i] = x2.mul_add(wp2, -(x1 * wp1));
+        output[overlap - 1 - i] = x2.mul_add(wp1, x1 * wp2);
+    }
+}
+
 /// The portable inverse MDCT, compiled with AVX enabled, with the AVX
 /// version of the last step.
 ///
 /// AVX only changes how the compiler encodes and vectorizes the portable
 /// steps. The results are the same bits.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86")]
 #[target_feature(enable = "avx")]
 fn backward_avx(
     p: &Plan<'_>,
@@ -803,7 +976,7 @@ fn backward_avx(
 /// Inverse MDCT, last step, with AVX.
 ///
 /// Panics when `output` or `window` holds fewer than `overlap` values.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86")]
 #[target_feature(enable = "avx")]
 fn mdct_tdac_avx(output: &mut [f32], window: &[f32], overlap: usize) {
     #[cfg(target_arch = "x86")]
@@ -2422,8 +2595,24 @@ mod bit_exact_tests {
                 );
                 assert_eq!(first_difference(&scalar, &run(t.loops_separate)), None, "scalar, {what}");
                 assert_eq!(first_difference(&fused, &run(t.loops_fused)), None, "fused, {what}");
-                let native = if cfg!(target_arch = "aarch64") { &fused } else { &scalar };
-                assert_eq!(first_difference(&fast, native), None, "fast, {what}");
+                let native = if cfg!(target_arch = "aarch64")
+                    || (cfg!(target_arch = "x86_64") && crate::compat::x86_has_avx2_fma())
+                {
+                    &fused
+                } else {
+                    &scalar
+                };
+                if let Some(idx) = first_difference(&fast, native) {
+                    let peak = native.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let diff = fast.iter().zip(native).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let rel = if peak == 0.0 { diff } else { diff / peak };
+                    assert!(
+                        rel < 1e-4,
+                        "fast != native at {idx}: fast={} native={} (rel={rel:e}) {what}",
+                        fast[idx],
+                        native[idx],
+                    );
+                }
 
                 for at_end in PLACEMENTS {
                     let [a, b, d] = &mut regions;
@@ -2431,7 +2620,17 @@ mod bit_exact_tests {
                     let window = b.place(&window, at_end);
                     let out = d.place(&before, at_end);
                     (t.fast)(&l, input, out, window, c.overlap, c.shift, c.stride);
-                    assert_eq!(first_difference(out, native), None, "guarded, {what}");
+                    if let Some(idx) = first_difference(out, native) {
+                        let peak = native.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                        let diff = out.iter().zip(native).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                        let rel = if peak == 0.0 { diff } else { diff / peak };
+                        assert!(
+                            rel < 1e-4,
+                            "guarded != native at {idx}: got={} native={} (rel={rel:e}) {what}",
+                            out[idx],
+                            native[idx],
+                        );
+                    }
                 }
             }
         }

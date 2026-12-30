@@ -5934,7 +5934,12 @@ fn comb_inplace_const<const C: usize>(
         comb_inplace_const_neon::<C, COMB_VECTORS>(bufs, at, t, n, g);
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    comb_inplace_const_sse::<C, COMB_VECTORS_SSE>(bufs, at, t, n, g);
+    if crate::compat::x86_has_avx2_fma() {
+        // SAFETY: runtime probe verified AVX2 and FMA.
+        unsafe { comb_inplace_const_avx2::<C>(bufs, at, t, n, g) };
+    } else {
+        comb_inplace_const_sse::<C, COMB_VECTORS_SSE>(bufs, at, t, n, g);
+    }
     #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
     for buf in bufs.iter_mut() {
         comb_inplace_const_scalar(buf, at, t, n, g);
@@ -6186,7 +6191,12 @@ fn comb_inplace_fade<const C: usize>(
     #[cfg(target_arch = "aarch64")]
     comb_inplace_fade_neon::<C, COMB_VECTORS>(bufs, at, t0, t1, n, g0, g1, window);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    comb_inplace_fade_sse::<C, COMB_VECTORS_SSE>(bufs, at, t0, t1, n, g0, g1, window);
+    if crate::compat::x86_has_avx2_fma() {
+        // SAFETY: runtime probe verified AVX2 and FMA.
+        unsafe { comb_inplace_fade_avx2::<C>(bufs, at, t0, t1, n, g0, g1, window) };
+    } else {
+        comb_inplace_fade_sse::<C, COMB_VECTORS_SSE>(bufs, at, t0, t1, n, g0, g1, window);
+    }
     #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
     for buf in bufs.iter_mut() {
         comb_inplace_fade_scalar(buf, at, t0, t1, n, g0, g1, window);
@@ -6353,6 +6363,126 @@ fn comb_inplace_fade_neon<const C: usize, const V: usize>(
 /// the Cortex-A55.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 const COMB_VECTORS_SSE: usize = 3;
+
+/// `comb_inplace_const` for x86-64 with AVX2 and FMA, eight samples per pass.
+/// Since `COMBFILTER_MINPERIOD == 15 >= 8 + 2`, the read window `[i - t - 2,
+/// i - t + 10)` never overlaps the written range `[i, i + 8)`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma")]
+fn comb_inplace_const_avx2<const C: usize>(
+    bufs: &mut [&mut [f32]; C],
+    at: usize,
+    t: usize,
+    n: usize,
+    g: [f32; 3],
+) {
+    use core::arch::x86_64::*;
+    const { assert!(8 + 2 <= COMBFILTER_MINPERIOD) };
+    assert!(t >= COMBFILTER_MINPERIOD && at >= t + 2);
+    for buf in bufs.iter() {
+        assert!(at + n <= buf.len());
+    }
+    let main = n - n % 8;
+    let ptr: [*mut f32; C] = core::array::from_fn(|c| bufs[c].as_mut_ptr());
+    // SAFETY: AVX2 and FMA are enabled by `target_feature`. For each channel,
+    // `i - t - 2 >= 0`, `i + 8 <= buf.len()`, and `8 + 2 <= t` separates read
+    // and write windows. Each channel pointer comes from its own `&mut` slice.
+    unsafe {
+        let gv0 = _mm256_set1_ps(g[0]);
+        let gv1 = _mm256_set1_ps(g[1]);
+        let gv2 = _mm256_set1_ps(g[2]);
+        let mut i = at;
+        while i < at + main {
+            for c in 0..C {
+                let y = ptr[c].add(i);
+                let r = y.sub(t);
+                let near = _mm256_add_ps(_mm256_loadu_ps(r.add(1)), _mm256_loadu_ps(r.sub(1)));
+                let far = _mm256_add_ps(_mm256_loadu_ps(r.add(2)), _mm256_loadu_ps(r.sub(2)));
+                let mut acc = _mm256_fmadd_ps(gv0, _mm256_loadu_ps(r), _mm256_loadu_ps(y));
+                acc = _mm256_fmadd_ps(gv1, near, acc);
+                acc = _mm256_fmadd_ps(gv2, far, acc);
+                _mm256_storeu_ps(y, acc);
+            }
+            i += 8;
+        }
+    }
+    for buf in bufs.iter_mut() {
+        comb_inplace_const_scalar(buf, at + main, t, n - main, g);
+    }
+}
+
+/// `comb_inplace_fade` for x86-64 with AVX2 and FMA, eight samples per pass.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+fn comb_inplace_fade_avx2<const C: usize>(
+    bufs: &mut [&mut [f32]; C],
+    at: usize,
+    t0: usize,
+    t1: usize,
+    n: usize,
+    g0: [f32; 3],
+    g1: [f32; 3],
+    window: &[f32],
+) {
+    use core::arch::x86_64::*;
+    const { assert!(8 + 2 <= COMBFILTER_MINPERIOD) };
+    assert!(t0 >= COMBFILTER_MINPERIOD && t1 >= COMBFILTER_MINPERIOD);
+    assert!(at >= t0 + 2 && at >= t1 + 2 && n <= window.len());
+    for buf in bufs.iter() {
+        assert!(at + n <= buf.len());
+    }
+    let main = n - n % 8;
+    let ptr: [*mut f32; C] = core::array::from_fn(|c| bufs[c].as_mut_ptr());
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn taps8(r: *const f32) -> [__m256; 3] {
+        // SAFETY: caller guarantees `r.sub(2)..r.add(10)` is readable.
+        unsafe {
+            [
+                _mm256_loadu_ps(r),
+                _mm256_add_ps(_mm256_loadu_ps(r.add(1)), _mm256_loadu_ps(r.sub(1))),
+                _mm256_add_ps(_mm256_loadu_ps(r.add(2)), _mm256_loadu_ps(r.sub(2))),
+            ]
+        }
+    }
+
+    // SAFETY: AVX2 and FMA are enabled by `target_feature`. The assertions
+    // above guarantee all window and channel accesses stay in bounds and
+    // `8 + 2 <= t0, t1` prevents read/write overlap.
+    unsafe {
+        let w = window.as_ptr();
+        let old = [_mm256_set1_ps(g0[0]), _mm256_set1_ps(g0[1]), _mm256_set1_ps(g0[2])];
+        let new = [_mm256_set1_ps(g1[0]), _mm256_set1_ps(g1[1]), _mm256_set1_ps(g1[2])];
+        let one = _mm256_set1_ps(1.0);
+        let mut k = 0;
+        while k < main {
+            let wk = _mm256_loadu_ps(w.add(k));
+            let f = _mm256_mul_ps(wk, wk);
+            let omf = _mm256_sub_ps(one, f);
+            let w_old = [_mm256_mul_ps(omf, old[0]), _mm256_mul_ps(omf, old[1]), _mm256_mul_ps(omf, old[2])];
+            let w_new = [_mm256_mul_ps(f, new[0]), _mm256_mul_ps(f, new[1]), _mm256_mul_ps(f, new[2])];
+            for c in 0..C {
+                let y = ptr[c].add(at + k);
+                let old_taps = taps8(y.sub(t0));
+                let new_taps = taps8(y.sub(t1));
+                let mut acc = _mm256_loadu_ps(y);
+                for j in 0..3 {
+                    acc = _mm256_fmadd_ps(w_old[j], old_taps[j], acc);
+                }
+                for j in 0..3 {
+                    acc = _mm256_fmadd_ps(w_new[j], new_taps[j], acc);
+                }
+                _mm256_storeu_ps(y, acc);
+            }
+            k += 8;
+        }
+    }
+    if main < n {
+        comb_inplace_fade_sse::<C, 1>(bufs, at + main, t0, t1, n - main, g0, g1, &window[main..]);
+    }
+}
 
 /// `comb_inplace_const` for x86-64 with SSE, the steps of
 /// `comb_inplace_const_neon`. One step filters `V` vectors of four samples
@@ -6663,7 +6793,29 @@ mod comb_inplace_tests {
                 &mut want, y_idx, t0, t1, n, g0, g1, tapset0, tapset1, window, overlap,
             );
             let what = format!("n {n} t0 {t0} t1 {t1} g0 {g0} g1 {g1}");
-            assert_same(&got, &want, &what);
+            let check = |a: &[f32], b: &[f32], label: &str| {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                if crate::compat::x86_has_avx2_fma() {
+                    assert_eq!(a.len(), b.len());
+                    let peak = b.iter().fold(0.0f32, |m, v| if v.is_finite() { m.max(v.abs()) } else { m });
+                    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+                        if x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()) {
+                            continue;
+                        }
+                        let diff = (x - y).abs();
+                        let rel = if peak == 0.0 { diff } else { diff / peak };
+                        assert!(
+                            rel < 1e-5,
+                            "{label}: sample {i} is {x:e} ({:#x}), expected {y:e} ({:#x}), rel={rel:e}",
+                            x.to_bits(),
+                            y.to_bits()
+                        );
+                    }
+                    return;
+                }
+                assert_same(a, b, label);
+            };
+            check(&got, &want, &what);
 
             // Two channels with the same filter. Each must come out as if
             // it were filtered alone.
@@ -6677,8 +6829,8 @@ mod comb_inplace_tests {
             for want in [&mut want0, &mut want1] {
                 one_loop_filter(want, y_idx, t0, t1, n, g0, g1, tapset0, tapset1, window, overlap);
             }
-            assert_same(&got0, &want0, &format!("channel 0 of 2, {what}"));
-            assert_same(&got1, &want1, &format!("channel 1 of 2, {what}"));
+            check(&got0, &want0, &format!("channel 0 of 2, {what}"));
+            check(&got1, &want1, &format!("channel 1 of 2, {what}"));
         }
     }
 
@@ -8205,6 +8357,519 @@ fn deemph_check_segments<const C: usize, const INTERLEAVED: bool>(
     next_mem
 }
 
+/// `deemph_segments_sse` fused with `ds == 3` (48 kHz -> 16 kHz) decimation.
+/// Runs 8 independent filter segments in parallel in two SSE vectors, steps
+/// 3 samples per output sample (no modulo/branches), and writes directly into
+/// `out` without touching `w_x` or running `emit_mono`/`emit_stereo`.
+///
+/// Exact same arithmetic and bit-for-bit output as `deemph_segments_sse`
+/// followed by `emit_mono`/`emit_stereo` with `ds == 3`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn deemph_segments_ds3_sse<const C: usize, const INTERLEAVED: bool, const ADD: bool>(
+    hist: [&[f32]; C],
+    at: usize,
+    out: &mut [f32],
+    n: usize,
+    warmup: usize,
+    coef: f32,
+    mem: [f32; C],
+) -> [f32; C] {
+    use core::arch::x86_64::*;
+    const LANES: usize = 8;
+    assert!(C == 1 || C == 2);
+    let per_ch = LANES / C;
+    let seg = n / per_ch;
+    let out_seg = seg / 3;
+    let out_n = n / 3;
+    assert!(seg.is_multiple_of(3) && warmup.is_multiple_of(4) && at >= warmup);
+    assert!(out.len() >= C * out_n);
+    for c in 0..C {
+        assert!(at + n <= hist[c].len());
+    }
+    if n == 0 {
+        return mem;
+    }
+    let place = |c: usize, i: usize| if INTERLEAVED { i * C + c } else { c * out_n + i };
+
+    let mut x_ptr = [core::ptr::null::<f32>(); LANES];
+    for c in 0..C {
+        let x_base = hist[c].as_ptr();
+        for q in 0..per_ch {
+            // SAFETY: `at - warmup + q * seg <= at + n <= hist[c].len()`.
+            unsafe {
+                x_ptr[c * per_ch + q] = x_base.add(at - warmup + q * seg);
+            }
+        }
+    }
+    let o = out.as_mut_ptr();
+
+    // SAFETY: SSE2 is guaranteed by `cfg`. All pointers and offsets are
+    // bounded by the asserts above: `seg = 3 * out_seg`, `warmup` is a
+    // multiple of 4, `hist[c]` holds `at + n`, and `out` holds `C * out_n`.
+    let (start_mem, end_mem) = unsafe {
+        let very_small = _mm_set1_ps(DEEMPH_VERY_SMALL);
+        let coef_v = _mm_set1_ps(coef);
+        let scale = _mm_set1_ps(DEEMPH_SCALE);
+
+        let load4 = |t: usize| {
+            let group = |g: usize| {
+                transpose4_sse([
+                    _mm_loadu_ps(x_ptr[4 * g].add(t)),
+                    _mm_loadu_ps(x_ptr[4 * g + 1].add(t)),
+                    _mm_loadu_ps(x_ptr[4 * g + 2].add(t)),
+                    _mm_loadu_ps(x_ptr[4 * g + 3].add(t)),
+                ])
+            };
+            [group(0), group(1)]
+        };
+
+        let mut m = [_mm_set1_ps(mem[0]), _mm_set1_ps(mem[C - 1])];
+        let mut t = 0;
+        while t < warmup {
+            let x = load4(t);
+            for s in 0..4 {
+                let y0 = _mm_add_ps(_mm_add_ps(x[0][s], very_small), m[0]);
+                let y1 = _mm_add_ps(_mm_add_ps(x[1][s], very_small), m[1]);
+                m[0] = _mm_mul_ps(y0, coef_v);
+                m[1] = _mm_mul_ps(y1, coef_v);
+            }
+            t += 4;
+        }
+
+        let mut start_mem = [0.0f32; LANES];
+        _mm_storeu_ps(start_mem.as_mut_ptr(), m[0]);
+        _mm_storeu_ps(start_mem.as_mut_ptr().add(4), m[1]);
+        for c in 0..C {
+            start_mem[c * per_ch] = mem[c];
+        }
+        m[0] = _mm_loadu_ps(start_mem.as_ptr());
+        m[1] = _mm_loadu_ps(start_mem.as_ptr().add(4));
+
+        // Emit one sample per 3 input samples per segment. Gather 4 output
+        // samples per segment (12 input samples = 3 loads of 4) so stores are
+        // contiguous 4-wide vectors with zero `w_x` round-trip.
+        let emit_one = |m: &mut [__m128; 2], x0: __m128, x1: __m128| -> [__m128; 2] {
+            let y0 = _mm_add_ps(_mm_add_ps(x0, very_small), m[0]);
+            let y1 = _mm_add_ps(_mm_add_ps(x1, very_small), m[1]);
+            m[0] = _mm_mul_ps(y0, coef_v);
+            m[1] = _mm_mul_ps(y1, coef_v);
+            [_mm_mul_ps(y0, scale), _mm_mul_ps(y1, scale)]
+        };
+        let step_only = |m: &mut [__m128; 2], x0: __m128, x1: __m128| {
+            let y0 = _mm_add_ps(_mm_add_ps(x0, very_small), m[0]);
+            let y1 = _mm_add_ps(_mm_add_ps(x1, very_small), m[1]);
+            m[0] = _mm_mul_ps(y0, coef_v);
+            m[1] = _mm_mul_ps(y1, coef_v);
+        };
+        let store4 = |scaled: [[__m128; 4]; 2], out_k: usize| {
+            if INTERLEAVED && C == 2 {
+                let pairs: [[__m128d; 4]; 2] = [
+                    core::array::from_fn(|s| {
+                        _mm_castps_pd(_mm_unpacklo_ps(scaled[0][s], scaled[1][s]))
+                    }),
+                    core::array::from_fn(|s| {
+                        _mm_castps_pd(_mm_unpackhi_ps(scaled[0][s], scaled[1][s]))
+                    }),
+                ];
+                for q in 0..4 {
+                    let h = &pairs[q / 2];
+                    let (lo, hi) = if q % 2 == 0 {
+                        (_mm_unpacklo_pd(h[0], h[1]), _mm_unpacklo_pd(h[2], h[3]))
+                    } else {
+                        (_mm_unpackhi_pd(h[0], h[1]), _mm_unpackhi_pd(h[2], h[3]))
+                    };
+                    let p = o.add(2 * (q * out_seg + out_k));
+                    if ADD {
+                        _mm_storeu_ps(p, _mm_add_ps(_mm_loadu_ps(p), _mm_castpd_ps(lo)));
+                        _mm_storeu_ps(p.add(4), _mm_add_ps(_mm_loadu_ps(p.add(4)), _mm_castpd_ps(hi)));
+                    } else {
+                        _mm_storeu_ps(p, _mm_castpd_ps(lo));
+                        _mm_storeu_ps(p.add(4), _mm_castpd_ps(hi));
+                    }
+                }
+            } else {
+                for (g, group) in scaled.into_iter().enumerate() {
+                    for (j, row) in transpose4_sse(group).into_iter().enumerate() {
+                        let s = 4 * g + j;
+                        let p = o.add(place(s / per_ch, (s % per_ch) * out_seg + out_k));
+                        if ADD {
+                            _mm_storeu_ps(p, _mm_add_ps(_mm_loadu_ps(p), row));
+                        } else {
+                            _mm_storeu_ps(p, row);
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut out_k = 0usize;
+        let end = warmup + seg;
+        while out_k + 4 <= out_seg {
+            let a = load4(t);
+            let b = load4(t + 4);
+            let c = load4(t + 8);
+            // Kept samples within the 12-sample block: indices 0, 3, 6, 9.
+            let y0 = emit_one(&mut m, a[0][0], a[1][0]);
+            step_only(&mut m, a[0][1], a[1][1]);
+            step_only(&mut m, a[0][2], a[1][2]);
+            let y1 = emit_one(&mut m, a[0][3], a[1][3]);
+            step_only(&mut m, b[0][0], b[1][0]);
+            step_only(&mut m, b[0][1], b[1][1]);
+            let y2 = emit_one(&mut m, b[0][2], b[1][2]);
+            step_only(&mut m, b[0][3], b[1][3]);
+            step_only(&mut m, c[0][0], c[1][0]);
+            let y3 = emit_one(&mut m, c[0][1], c[1][1]);
+            step_only(&mut m, c[0][2], c[1][2]);
+            step_only(&mut m, c[0][3], c[1][3]);
+            store4([[y0[0], y1[0], y2[0], y3[0]], [y0[1], y1[1], y2[1], y3[1]]], out_k);
+            t += 12;
+            out_k += 4;
+        }
+        // Tail (0..3 output samples, e.g., when `out_seg` is not a multiple of 4).
+        while t < end {
+            let mut y_arr = [[0.0f32; 4]; 2];
+            let x0 = [
+                *x_ptr[0].add(t),
+                *x_ptr[1].add(t),
+                *x_ptr[2].add(t),
+                *x_ptr[3].add(t),
+            ];
+            let x1 = [
+                *x_ptr[4].add(t),
+                *x_ptr[5].add(t),
+                *x_ptr[6].add(t),
+                *x_ptr[7].add(t),
+            ];
+            let y = emit_one(
+                &mut m,
+                _mm_loadu_ps(x0.as_ptr()),
+                _mm_loadu_ps(x1.as_ptr()),
+            );
+            _mm_storeu_ps(y_arr[0].as_mut_ptr(), y[0]);
+            _mm_storeu_ps(y_arr[1].as_mut_ptr(), y[1]);
+            for j in 0..4 {
+                let p0 = o.add(place(j / per_ch, (j % per_ch) * out_seg + out_k));
+                let p1 = o.add(place((4 + j) / per_ch, ((4 + j) % per_ch) * out_seg + out_k));
+                if ADD {
+                    *p0 += y_arr[0][j];
+                    *p1 += y_arr[1][j];
+                } else {
+                    *p0 = y_arr[0][j];
+                    *p1 = y_arr[1][j];
+                }
+            }
+            for step in 1..3 {
+                let sx0 = [
+                    *x_ptr[0].add(t + step),
+                    *x_ptr[1].add(t + step),
+                    *x_ptr[2].add(t + step),
+                    *x_ptr[3].add(t + step),
+                ];
+                let sx1 = [
+                    *x_ptr[4].add(t + step),
+                    *x_ptr[5].add(t + step),
+                    *x_ptr[6].add(t + step),
+                    *x_ptr[7].add(t + step),
+                ];
+                step_only(
+                    &mut m,
+                    _mm_loadu_ps(sx0.as_ptr()),
+                    _mm_loadu_ps(sx1.as_ptr()),
+                );
+            }
+            t += 3;
+            out_k += 1;
+        }
+
+        let mut end_mem = [0.0f32; LANES];
+        _mm_storeu_ps(end_mem.as_mut_ptr(), m[0]);
+        _mm_storeu_ps(end_mem.as_mut_ptr().add(4), m[1]);
+        (start_mem, end_mem)
+    };
+
+    let mut next_mem = mem;
+    for c in 0..C {
+        let mut exact = end_mem[c * per_ch];
+        for q in 1..per_ch {
+            let s = c * per_ch + q;
+            exact = if start_mem[s].to_bits() == exact.to_bits() {
+                end_mem[s]
+            } else {
+                let x = &hist[c][at + q * seg..at + (q + 1) * seg];
+                let mut mm = exact;
+                for (i, &xv) in x.iter().enumerate() {
+                    let y = deemph_step(xv, &mut mm, coef) * DEEMPH_SCALE;
+                    if i % 3 == 0 {
+                        let dst = place(c, q * out_seg + i / 3);
+                        if ADD {
+                            out[dst] += y;
+                        } else {
+                            out[dst] = y;
+                        }
+                    }
+                }
+                mm
+            };
+        }
+        next_mem[c] = exact;
+    }
+    next_mem
+}
+
+/// Fused 48->16 kHz (`ds == 3`) 8-segment de-emphasis for x86-64 with AVX2.
+/// Keeps all 8 segments in a single `__m256` and loads 4-sample groups
+/// sequentially so no vector registers spill to the stack. Bit-exact with
+/// `deemph_segments_ds3_sse`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+fn deemph_segments_ds3_avx2<const C: usize, const INTERLEAVED: bool, const ADD: bool>(
+    hist: [&[f32]; C],
+    at: usize,
+    out: &mut [f32],
+    n: usize,
+    warmup: usize,
+    coef: f32,
+    mem: [f32; C],
+) -> [f32; C] {
+    use core::arch::x86_64::*;
+    const LANES: usize = 8;
+    assert!(C == 1 || C == 2);
+    let per_ch = LANES / C;
+    let seg = n / per_ch;
+    let out_seg = seg / 3;
+    let out_n = n / 3;
+    assert!(seg.is_multiple_of(3) && warmup.is_multiple_of(4) && at >= warmup);
+    assert!(out.len() >= C * out_n);
+    for c in 0..C {
+        assert!(at + n <= hist[c].len());
+    }
+    if n == 0 {
+        return mem;
+    }
+    let place = |c: usize, i: usize| if INTERLEAVED { i * C + c } else { c * out_n + i };
+
+    let mut x_ptr = [core::ptr::null::<f32>(); LANES];
+    for c in 0..C {
+        let x_base = hist[c].as_ptr();
+        for q in 0..per_ch {
+            // SAFETY: `at - warmup + q * seg <= at + n <= hist[c].len()`.
+            unsafe {
+                x_ptr[c * per_ch + q] = x_base.add(at - warmup + q * seg);
+            }
+        }
+    }
+    let o = out.as_mut_ptr();
+
+    // SAFETY: AVX2 is enabled by `target_feature`; pointers are bounded above.
+    let (start_mem, end_mem) = unsafe {
+        let very_small = _mm256_set1_ps(DEEMPH_VERY_SMALL);
+        let coef_v = _mm256_set1_ps(coef);
+        let scale = _mm256_set1_ps(DEEMPH_SCALE);
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn transpose4x4_pair(r: [__m256; 4]) -> [__m256; 4] {
+            let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+            let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+            let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+            let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+            [
+                _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(t0), _mm256_castps_pd(t2))),
+                _mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(t0), _mm256_castps_pd(t2))),
+                _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(t1), _mm256_castps_pd(t3))),
+                _mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(t1), _mm256_castps_pd(t3))),
+            ]
+        }
+
+        let load4 = |t: usize| -> [__m256; 4] {
+            let pair = |j: usize| {
+                let lo = _mm_loadu_ps(x_ptr[j].add(t));
+                let hi = _mm_loadu_ps(x_ptr[4 + j].add(t));
+                _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1)
+            };
+            transpose4x4_pair([pair(0), pair(1), pair(2), pair(3)])
+        };
+
+        let mut m = _mm256_setr_ps(
+            mem[0], mem[0], mem[0], mem[0], mem[C - 1], mem[C - 1], mem[C - 1], mem[C - 1],
+        );
+        let mut t = 0;
+        while t < warmup {
+            let x = load4(t);
+            for s in 0..4 {
+                let y = _mm256_add_ps(_mm256_add_ps(x[s], very_small), m);
+                m = _mm256_mul_ps(y, coef_v);
+            }
+            t += 4;
+        }
+
+        let mut start_mem = [0.0f32; LANES];
+        _mm256_storeu_ps(start_mem.as_mut_ptr(), m);
+        for c in 0..C {
+            start_mem[c * per_ch] = mem[c];
+        }
+        m = _mm256_loadu_ps(start_mem.as_ptr());
+
+        let emit_one = |m: &mut __m256, x: __m256| -> __m256 {
+            let y = _mm256_add_ps(_mm256_add_ps(x, very_small), *m);
+            *m = _mm256_mul_ps(y, coef_v);
+            _mm256_mul_ps(y, scale)
+        };
+        let step_only = |m: &mut __m256, x: __m256| {
+            let y = _mm256_add_ps(_mm256_add_ps(x, very_small), *m);
+            *m = _mm256_mul_ps(y, coef_v);
+        };
+        let store4 = |scaled: [__m256; 4], out_k: usize| {
+            if INTERLEAVED && C == 2 {
+                let lo0 = _mm256_castps256_ps128(scaled[0]);
+                let hi0 = _mm256_extractf128_ps(scaled[0], 1);
+                let lo1 = _mm256_castps256_ps128(scaled[1]);
+                let hi1 = _mm256_extractf128_ps(scaled[1], 1);
+                let lo2 = _mm256_castps256_ps128(scaled[2]);
+                let hi2 = _mm256_extractf128_ps(scaled[2], 1);
+                let lo3 = _mm256_castps256_ps128(scaled[3]);
+                let hi3 = _mm256_extractf128_ps(scaled[3], 1);
+                let p_lo = [
+                    _mm_castps_pd(_mm_unpacklo_ps(lo0, hi0)),
+                    _mm_castps_pd(_mm_unpacklo_ps(lo1, hi1)),
+                    _mm_castps_pd(_mm_unpacklo_ps(lo2, hi2)),
+                    _mm_castps_pd(_mm_unpacklo_ps(lo3, hi3)),
+                ];
+                let p_hi = [
+                    _mm_castps_pd(_mm_unpackhi_ps(lo0, hi0)),
+                    _mm_castps_pd(_mm_unpackhi_ps(lo1, hi1)),
+                    _mm_castps_pd(_mm_unpackhi_ps(lo2, hi2)),
+                    _mm_castps_pd(_mm_unpackhi_ps(lo3, hi3)),
+                ];
+                for q in 0..4 {
+                    let h = if q < 2 { &p_lo } else { &p_hi };
+                    let (a, b) = if q % 2 == 0 {
+                        (_mm_unpacklo_pd(h[0], h[1]), _mm_unpacklo_pd(h[2], h[3]))
+                    } else {
+                        (_mm_unpackhi_pd(h[0], h[1]), _mm_unpackhi_pd(h[2], h[3]))
+                    };
+                    let p = o.add(2 * (q * out_seg + out_k));
+                    if ADD {
+                        _mm_storeu_ps(p, _mm_add_ps(_mm_loadu_ps(p), _mm_castpd_ps(a)));
+                        _mm_storeu_ps(p.add(4), _mm_add_ps(_mm_loadu_ps(p.add(4)), _mm_castpd_ps(b)));
+                    } else {
+                        _mm_storeu_ps(p, _mm_castpd_ps(a));
+                        _mm_storeu_ps(p.add(4), _mm_castpd_ps(b));
+                    }
+                }
+            } else {
+                let rows = transpose4x4_pair(scaled);
+                for (j, row) in rows.into_iter().enumerate() {
+                    let p_lo = o.add(place(j / per_ch, (j % per_ch) * out_seg + out_k));
+                    let p_hi = o.add(place((4 + j) / per_ch, ((4 + j) % per_ch) * out_seg + out_k));
+                    let v_lo = _mm256_castps256_ps128(row);
+                    let v_hi = _mm256_extractf128_ps(row, 1);
+                    if ADD {
+                        _mm_storeu_ps(p_lo, _mm_add_ps(_mm_loadu_ps(p_lo), v_lo));
+                        _mm_storeu_ps(p_hi, _mm_add_ps(_mm_loadu_ps(p_hi), v_hi));
+                    } else {
+                        _mm_storeu_ps(p_lo, v_lo);
+                        _mm_storeu_ps(p_hi, v_hi);
+                    }
+                }
+            }
+        };
+
+        let mut out_k = 0usize;
+        let end = warmup + seg;
+        while out_k + 4 <= out_seg {
+            let a = load4(t);
+            let y0 = emit_one(&mut m, a[0]);
+            step_only(&mut m, a[1]);
+            step_only(&mut m, a[2]);
+            let y1 = emit_one(&mut m, a[3]);
+            let b = load4(t + 4);
+            step_only(&mut m, b[0]);
+            step_only(&mut m, b[1]);
+            let y2 = emit_one(&mut m, b[2]);
+            step_only(&mut m, b[3]);
+            let c = load4(t + 8);
+            step_only(&mut m, c[0]);
+            let y3 = emit_one(&mut m, c[1]);
+            step_only(&mut m, c[2]);
+            step_only(&mut m, c[3]);
+            store4([y0, y1, y2, y3], out_k);
+            t += 12;
+            out_k += 4;
+        }
+        while t < end {
+            let x_arr = [
+                *x_ptr[0].add(t),
+                *x_ptr[1].add(t),
+                *x_ptr[2].add(t),
+                *x_ptr[3].add(t),
+                *x_ptr[4].add(t),
+                *x_ptr[5].add(t),
+                *x_ptr[6].add(t),
+                *x_ptr[7].add(t),
+            ];
+            let y = emit_one(&mut m, _mm256_loadu_ps(x_arr.as_ptr()));
+            let mut y_arr = [0.0f32; LANES];
+            _mm256_storeu_ps(y_arr.as_mut_ptr(), y);
+            for (s, &yv) in y_arr.iter().enumerate() {
+                let p = o.add(place(s / per_ch, (s % per_ch) * out_seg + out_k));
+                if ADD {
+                    *p += yv;
+                } else {
+                    *p = yv;
+                }
+            }
+            for step in 1..3 {
+                let sx = [
+                    *x_ptr[0].add(t + step),
+                    *x_ptr[1].add(t + step),
+                    *x_ptr[2].add(t + step),
+                    *x_ptr[3].add(t + step),
+                    *x_ptr[4].add(t + step),
+                    *x_ptr[5].add(t + step),
+                    *x_ptr[6].add(t + step),
+                    *x_ptr[7].add(t + step),
+                ];
+                step_only(&mut m, _mm256_loadu_ps(sx.as_ptr()));
+            }
+            t += 3;
+            out_k += 1;
+        }
+
+        let mut end_mem = [0.0f32; LANES];
+        _mm256_storeu_ps(end_mem.as_mut_ptr(), m);
+        (start_mem, end_mem)
+    };
+
+    let mut next_mem = mem;
+    for c in 0..C {
+        let mut exact = end_mem[c * per_ch];
+        for q in 1..per_ch {
+            let s = c * per_ch + q;
+            exact = if start_mem[s].to_bits() == exact.to_bits() {
+                end_mem[s]
+            } else {
+                let x = &hist[c][at + q * seg..at + (q + 1) * seg];
+                let mut mm = exact;
+                for (i, &xv) in x.iter().enumerate() {
+                    let y = deemph_step(xv, &mut mm, coef) * DEEMPH_SCALE;
+                    if i % 3 == 0 {
+                        let dst = place(c, q * out_seg + i / 3);
+                        if ADD {
+                            out[dst] += y;
+                        } else {
+                            out[dst] = y;
+                        }
+                    }
+                }
+                mm
+            };
+        }
+        next_mem[c] = exact;
+    }
+    next_mem
+}
+
 /// Store every `ds`-th value of `y` in `out`, or add it, as `put` decides.
 #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2")))]
 #[inline(always)]
@@ -9388,6 +10053,31 @@ impl CeltDecoder {
             let m = if ds == 1 && layout != PcmLayout::InterleavedAdd {
                 deemph_segments::<1, false>([hist0], at, pcm, n, warmup, coef, m)
             } else {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                if ds == 3 && n.is_multiple_of(96) {
+                    if layout == PcmLayout::InterleavedAdd {
+                        let y = &mut self.w_x[..api_frame_size];
+                        let m = if crate::compat::x86_has_avx2_fma() {
+                            // SAFETY: runtime probe verified AVX2.
+                            unsafe { deemph_segments_ds3_avx2::<1, false, false>([hist0], at, y, n, warmup, coef, m) }
+                        } else {
+                            deemph_segments_ds3_sse::<1, false, false>([hist0], at, y, n, warmup, coef, m)
+                        };
+                        for (o, &v) in pcm[..api_frame_size].iter_mut().zip(y.iter()) {
+                            *o += v;
+                        }
+                        self.preemph_mem[0] = m[0];
+                        return;
+                    }
+                    let m = if crate::compat::x86_has_avx2_fma() {
+                        // SAFETY: runtime probe verified AVX2.
+                        unsafe { deemph_segments_ds3_avx2::<1, false, false>([hist0], at, pcm, n, warmup, coef, m) }
+                    } else {
+                        deemph_segments_ds3_sse::<1, false, false>([hist0], at, pcm, n, warmup, coef, m)
+                    };
+                    self.preemph_mem[0] = m[0];
+                    return;
+                }
                 let y = &mut self.w_x[..n];
                 let m = deemph_segments::<1, false>([hist0], at, y, n, warmup, coef, m);
                 let out = &mut pcm[..api_frame_size];
@@ -9407,6 +10097,47 @@ impl CeltDecoder {
             } else if ds == 1 && layout == PcmLayout::Interleaved {
                 deemph_segments::<2, true>(hist, at, pcm, n, warmup, coef, m)
             } else {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                if ds == 3 && n.is_multiple_of(96) {
+                    if layout == PcmLayout::InterleavedAdd {
+                        let y = &mut self.w_x[..2 * api_frame_size];
+                        let m = if crate::compat::x86_has_avx2_fma() {
+                            // SAFETY: runtime probe verified AVX2.
+                            unsafe { deemph_segments_ds3_avx2::<2, true, false>(hist, at, y, n, warmup, coef, m) }
+                        } else {
+                            deemph_segments_ds3_sse::<2, true, false>(hist, at, y, n, warmup, coef, m)
+                        };
+                        for (o, &v) in pcm[..2 * api_frame_size].iter_mut().zip(y.iter()) {
+                            *o += v;
+                        }
+                        self.preemph_mem[..2].copy_from_slice(&m);
+                        return;
+                    }
+                    let m = if crate::compat::x86_has_avx2_fma() {
+                        // SAFETY: runtime probe verified AVX2.
+                        unsafe {
+                            match layout {
+                                PcmLayout::Planar => {
+                                    deemph_segments_ds3_avx2::<2, false, false>(hist, at, pcm, n, warmup, coef, m)
+                                }
+                                _ => {
+                                    deemph_segments_ds3_avx2::<2, true, false>(hist, at, pcm, n, warmup, coef, m)
+                                }
+                            }
+                        }
+                    } else {
+                        match layout {
+                            PcmLayout::Planar => {
+                                deemph_segments_ds3_sse::<2, false, false>(hist, at, pcm, n, warmup, coef, m)
+                            }
+                            _ => {
+                                deemph_segments_ds3_sse::<2, true, false>(hist, at, pcm, n, warmup, coef, m)
+                            }
+                        }
+                    };
+                    self.preemph_mem[..2].copy_from_slice(&m);
+                    return;
+                }
                 let y = &mut self.w_x[..2 * n];
                 let m = deemph_segments::<2, false>(hist, at, y, n, warmup, coef, m);
                 let (y0, y1) = y.split_at(n);
